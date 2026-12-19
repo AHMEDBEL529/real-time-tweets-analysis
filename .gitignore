@@ -1,0 +1,19 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Secrets & local config
+.env
+
+# Spark & models
+checkpoint/
+spark-warehouse/
+models/
+*.jar
+
+# OS & Editors
+.DS_Store
+.vscode/
+.idea/
