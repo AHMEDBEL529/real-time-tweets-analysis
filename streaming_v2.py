@@ -1,106 +1,102 @@
-import requests
 import json
+import os
+import requests
 from kafka import KafkaProducer
 
-# To set your enviornment variables in your terminal run the following line:
-# export 'BEARER_TOKEN'='<your_bearer_token>'
-bearer_token = "AAAAAAAAAAAAAAAAAAAAAOotkAEAAAAAl1fMVFD0T6ZJ%2F6VNoxof738l4mE%3D1xGIAaCdV88LzB7Lmt8HcBQS1YpHHFVawjq8bocVP6l5x2ikpr"
+BEARER_TOKEN = os.getenv("BEARER_TOKEN")
+KAFKA_BOOTSTRAP_SERVERS = os.getenv("KAFKA_BOOTSTRAP_SERVERS", "localhost:9092")
+KAFKA_TOPIC = os.getenv("KAFKA_TOPIC", "tweets")
+STREAM_RULE = os.getenv(
+    "STREAM_RULE", "(covid OR covid19 OR covid-19) -is:retweet lang:en"
+)
+STREAM_RULE_TAG = os.getenv("STREAM_RULE_TAG", "covid")
+
+STREAM_RULES_URL = "https://api.twitter.com/2/tweets/search/stream/rules"
+STREAM_URL = (
+    "https://api.twitter.com/2/tweets/search/stream"
+    "?tweet.fields=created_at&expansions=geo.place_id"
+    "&place.fields=country,country_code,full_name,geo,id,name,place_type"
+)
 
 
-def bearer_oauth(r):
-    """
-    Method required by bearer token authentication.
-    """
-
-    r.headers["Authorization"] = f"Bearer {bearer_token}"
-    r.headers["User-Agent"] = "v2FilteredStreamPython"
-    return r
+def bearer_oauth(request):
+    """Attach Twitter/X API v2 Bearer Token authentication headers."""
+    if not BEARER_TOKEN:
+        raise RuntimeError(
+            "BEARER_TOKEN environment variable is not set. "
+            "Export BEARER_TOKEN='<your_token>' before running this script."
+        )
+    request.headers["Authorization"] = f"Bearer {BEARER_TOKEN}"
+    request.headers["User-Agent"] = "v2FilteredStreamPython"
+    return request
 
 
 def get_rules():
-    response = requests.get(
-        "https://api.twitter.com/2/tweets/search/stream/rules", auth=bearer_oauth
-    )
+    response = requests.get(STREAM_RULES_URL, auth=bearer_oauth, timeout=30)
     if response.status_code != 200:
-        raise Exception(
-            "Cannot get rules (HTTP {}): {}".format(response.status_code, response.text)
+        raise RuntimeError(
+            f"Cannot get rules (HTTP {response.status_code}): {response.text}"
         )
-    print(json.dumps(response.json()))
     return response.json()
 
 
 def delete_all_rules(rules):
-    if rules is None or "data" not in rules:
+    if not rules or "data" not in rules:
         return None
 
-    ids = list(map(lambda rule: rule["id"], rules["data"]))
-    payload = {"delete": {"ids": ids}}
+    ids = [rule["id"] for rule in rules["data"]]
     response = requests.post(
-        "https://api.twitter.com/2/tweets/search/stream/rules",
+        STREAM_RULES_URL,
         auth=bearer_oauth,
-        json=payload
+        json={"delete": {"ids": ids}},
+        timeout=30,
     )
     if response.status_code != 200:
-        raise Exception(
-            "Cannot delete rules (HTTP {}): {}".format(
-                response.status_code, response.text
-            )
+        raise RuntimeError(
+            f"Cannot delete rules (HTTP {response.status_code}): {response.text}"
         )
-    print(json.dumps(response.json()))
+    return response.json()
 
 
-def set_rules(delete):
-    # You can adjust the rules if needed
-    sample_rules = [
-        # {"value": "dog has:images", "tag": "dog pictures"},
-        # {"value": "cat has:images -grumpy", "tag": "cat pictures"},
-        {"value" : "(covid OR covid19 OR covid-19) -is:retweet lang:en", "tag" : "covid"},
-        # {"value" : "(lgbt #lgbt) -is:retweet lang:en", "tag" : "lgbt"},
-    ]
-    payload = {"add": sample_rules}
+def set_rules():
+    payload = {"add": [{"value": STREAM_RULE, "tag": STREAM_RULE_TAG}]}
     response = requests.post(
-        "https://api.twitter.com/2/tweets/search/stream/rules",
+        STREAM_RULES_URL,
         auth=bearer_oauth,
         json=payload,
+        timeout=30,
     )
     if response.status_code != 201:
-        raise Exception(
-            "Cannot add rules (HTTP {}): {}".format(response.status_code, response.text)
+        raise RuntimeError(
+            f"Cannot add rules (HTTP {response.status_code}): {response.text}"
         )
-    print(json.dumps(response.json()))
+    return response.json()
 
 
-def get_stream(set, producer):
-    response = requests.get(
-        "https://api.twitter.com/2/tweets/search/stream?tweet.fields=created_at&expansions=geo.place_id&place.fields=country,country_code,full_name,geo,id,name,place_type",
-        auth=bearer_oauth, 
-        stream=True,
-    )
-    print(response.status_code)
+def get_stream(producer: KafkaProducer):
+    response = requests.get(STREAM_URL, auth=bearer_oauth, stream=True, timeout=60)
     if response.status_code != 200:
-        raise Exception(
-            "Cannot get stream (HTTP {}): {}".format(
-                response.status_code, response.text
-            )
+        raise RuntimeError(
+            f"Cannot get stream (HTTP {response.status_code}): {response.text}"
         )
     for response_line in response.iter_lines():
         if response_line:
             json_response = json.loads(response_line)
-            message = {"text": json_response["data"]["text"], "created_at": json_response["data"]["created_at"]}
-            #message = json_response
-            #producer.send('tweets', message.encode('utf-8'))
-            producer.send('tweets', json.dumps(message).encode('utf-8'))
-            print("new message")
-            print(message)
+            data = json_response.get("data")
+            if not data:
+                continue
+            message = {"text": data["text"], "created_at": data["created_at"]}
+            producer.send(KAFKA_TOPIC, json.dumps(message).encode("utf-8"))
+            print("Published message:", message)
 
 
 def main():
-    producer = KafkaProducer(bootstrap_servers='localhost:9092')
-    print('producer is ready')
+    producer = KafkaProducer(bootstrap_servers=KAFKA_BOOTSTRAP_SERVERS)
+    print(f"Kafka producer connected to {KAFKA_BOOTSTRAP_SERVERS} (topic={KAFKA_TOPIC})")
     rules = get_rules()
-    delete = delete_all_rules(rules)
-    set = set_rules(delete)
-    get_stream(set, producer)
+    delete_all_rules(rules)
+    set_rules()
+    get_stream(producer)
 
 
 if __name__ == "__main__":
